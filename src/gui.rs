@@ -439,6 +439,44 @@ impl App {
         self.refresh_after_change();
     }
 
+    /// How many samples are in `bank`, or on the whole card when `bank` is `None`.
+    fn sample_count(&self, bank: Option<char>) -> usize {
+        self.card.as_ref().map_or(0, |card| {
+            card.pads()
+                .iter()
+                .filter(|pad| bank.is_none_or(|bank| bank == pad.bank) && pad.file.is_some())
+                .count()
+        })
+    }
+
+    /// Delete every sample in `bank`, or on every pad when `bank` is `None`, after confirming.
+    fn clear_pads(&mut self, bank: Option<char>, confirm: impl FnOnce(&str, &str) -> bool) {
+        let count = self.sample_count(bank);
+        let place = bank.map_or("on the card".to_string(), |bank| format!("in bank {bank}"));
+        if !confirm(
+            "Clear pads?",
+            &format!(
+                "Permanently delete all {count} sample(s) {place}? Their pad settings are \
+                 reset. This cannot be undone."
+            ),
+        ) {
+            return;
+        }
+        if !self.stop() {
+            return;
+        }
+        let Some(card) = self.card.as_mut() else {
+            self.message = "Open a formatted card first.".into();
+            return;
+        };
+        self.message = match card.clear_pads(bank) {
+            Ok(deleted) => format!("Deleted {deleted} sample(s) {place}."),
+            Err(error) => format!("Clear failed: {error}"),
+        };
+        self.selected = None;
+        self.refresh_after_change();
+    }
+
     fn pad_has_sample(&self, bank: char, number: u8) -> bool {
         self.card
             .as_ref()
@@ -1041,6 +1079,40 @@ impl eframe::App for App {
                                 {
                                     self.start_export();
                                 }
+                                let in_bank = self.sample_count(Some(self.bank));
+                                let on_card = self.sample_count(None);
+                                let mut clear = None;
+                                ui.add_enabled_ui(on_card > 0, |ui| {
+                                    ui.menu_button("Clear", |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                in_bank > 0,
+                                                egui::Button::new(format!(
+                                                    "Clear bank {} ({in_bank})",
+                                                    self.bank
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            clear = Some(Some(self.bank));
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(format!("Clear all pads ({on_card})"))
+                                            .clicked()
+                                        {
+                                            clear = Some(None);
+                                            ui.close_menu();
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(
+                                        "Delete every sample in this bank, or on the whole card",
+                                    );
+                                });
+                                if let Some(bank) = clear {
+                                    self.clear_pads(bank, Self::confirm);
+                                }
                             }
                             Some(transfer) => {
                                 ui.ctx()
@@ -1508,6 +1580,40 @@ mod tests {
         assert_eq!(std::fs::read(&exported).unwrap(), first);
         let card = app.card.as_ref().unwrap();
         assert!(card.pads().iter().all(|pad| pad.file.is_none()));
+    }
+
+    #[test]
+    fn clearing_asks_first_and_counts_the_samples() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app_with_samples(
+            temp.path(),
+            &["A0000001.WAV", "A0000005.WAV", "C0000002.WAV"],
+        );
+        let smpl = temp.path().join("ROLAND/SP-404SX/SMPL");
+        app.selected = Some(1);
+        assert_eq!(app.sample_count(Some('A')), 2);
+        assert_eq!(app.sample_count(None), 3);
+
+        app.clear_pads(Some('A'), |_, question| {
+            assert!(question.contains("all 2 sample(s) in bank A"));
+            false
+        });
+        assert!(smpl.join("A0000001.WAV").exists());
+        assert_eq!(app.selected, Some(1));
+
+        app.clear_pads(Some('A'), |_, _| true);
+        assert_eq!(app.message, "Deleted 2 sample(s) in bank A.");
+        assert!(!smpl.join("A0000001.WAV").exists());
+        assert!(!smpl.join("A0000005.WAV").exists());
+        assert!(smpl.join("C0000002.WAV").exists());
+        assert_eq!(app.selected, None);
+
+        app.clear_pads(None, |_, question| {
+            assert!(question.contains("all 1 sample(s) on the card"));
+            true
+        });
+        assert_eq!(app.message, "Deleted 1 sample(s) on the card.");
+        assert_eq!(app.sample_count(None), 0);
     }
 
     #[test]

@@ -794,6 +794,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn clearing_a_bank_then_all_pads_deletes_only_those_samples() {
+        let (root, mut card) = card();
+        let source = root.path().join("source.wav");
+        wav(&source, 2);
+        let empty = card.info.clone();
+        for (bank, number) in [('A', 1), ('A', 12), ('B', 1)] {
+            card.import_sample(bank, number, &source).unwrap();
+        }
+        let dir = sample_dir(root.path());
+        let mut info = fs::read(dir.join("PAD_INFO.BIN")).unwrap();
+        info[RECORD_SIZE + 16] = 99; // a setting on empty pad A2 is left alone
+        fs::write(dir.join("PAD_INFO.BIN"), &info).unwrap();
+        card = Card::open(root.path()).unwrap();
+        let b1 = fs::read(dir.join("B0000001.WAV")).unwrap();
+
+        assert_eq!(card.clear_pads(Some('a')).unwrap(), 2);
+        assert!(!dir.join("A0000001.WAV").exists());
+        assert!(!dir.join("A0000012.WAV").exists());
+        assert_eq!(fs::read(dir.join("B0000001.WAV")).unwrap(), b1);
+        let cleared = fs::read(dir.join("PAD_INFO.BIN")).unwrap();
+        assert_eq!(&cleared[..RECORD_SIZE], &empty_pad_record());
+        assert_eq!(
+            &cleared[RECORD_SIZE..11 * RECORD_SIZE],
+            &info[RECORD_SIZE..11 * RECORD_SIZE]
+        );
+        assert_eq!(
+            &cleared[11 * RECORD_SIZE..12 * RECORD_SIZE],
+            &empty_pad_record()
+        );
+        assert_eq!(&cleared[12 * RECORD_SIZE..], &info[12 * RECORD_SIZE..]);
+        assert_eq!(card.info, cleared);
+        assert!(!dir.join(".sp404sx-converter-transaction").exists());
+        assert!(card
+            .clear_pads(Some('A'))
+            .unwrap_err()
+            .to_string()
+            .contains("no samples"));
+        assert!(card.clear_pads(Some('K')).is_err());
+
+        assert_eq!(card.clear_pads(None).unwrap(), 1);
+        assert!(!dir.join("B0000001.WAV").exists());
+        let mut expected = empty;
+        expected[RECORD_SIZE + 16] = 99;
+        assert_eq!(fs::read(dir.join("PAD_INFO.BIN")).unwrap(), expected);
+        assert!(card.pads().iter().all(|pad| pad.file.is_none()));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn clearing_refuses_a_changed_card_or_an_unfinished_transaction() {
+        let (root, mut card) = card();
+        let source = root.path().join("source.wav");
+        wav(&source, 1);
+        card.import_sample('C', 3, &source).unwrap();
+        let dir = sample_dir(root.path());
+        let sample = fs::read(dir.join("C0000003.WAV")).unwrap();
+        let info = card.info.clone();
+
+        fs::write(dir.join("D0000001.WAV"), b"added elsewhere").unwrap();
+        assert!(card
+            .clear_pads(None)
+            .unwrap_err()
+            .to_string()
+            .contains("changed"));
+        assert_eq!(fs::read(dir.join("C0000003.WAV")).unwrap(), sample);
+        assert_eq!(
+            fs::read(dir.join("D0000001.WAV")).unwrap(),
+            b"added elsewhere"
+        );
+        assert_eq!(fs::read(dir.join("PAD_INFO.BIN")).unwrap(), info);
+        assert!(!dir.join(".sp404sx-converter-transaction").exists());
+
+        card = Card::open(root.path()).unwrap();
+        fs::create_dir(dir.join(".sp404sx-converter-transaction")).unwrap();
+        assert!(card
+            .clear_pads(Some('C'))
+            .unwrap_err()
+            .to_string()
+            .contains("unfinished transaction"));
+        assert_eq!(fs::read(dir.join("C0000003.WAV")).unwrap(), sample);
+    }
+
+    #[test]
     fn copy_move_and_swap_preserve_samples_and_settings() {
         use crate::PadTransfer;
         let (root, mut card) = card();
@@ -909,13 +992,7 @@ impl Card {
         }
         let index = (bank as usize - 'A' as usize) * PADS_PER_BANK + usize::from(number - 1);
         let dir = sample_dir(&self.root);
-        let transaction = dir.join(".sp404sx-converter-transaction");
-        fs::create_dir(&transaction).map_err(|e| {
-            error(format!(
-                "cannot start transaction at {}: {e}; check for an unfinished transaction",
-                transaction.display()
-            ))
-        })?;
+        let transaction = start_transaction(&dir)?;
         let mut retain = false;
         let result = (|| {
             let current = Card::open(&self.root)?;
@@ -1114,6 +1191,116 @@ impl Card {
             }
             Ok(())
         })();
+        self.finish_transaction(&transaction, retain, result)
+    }
+
+    /// Delete every sample in `bank`, or on every pad when `bank` is `None`, and reset those
+    /// pads' records to the factory defaults, in one transaction. Empty pads are left as they
+    /// are. Returns how many samples were deleted.
+    pub fn clear_pads(&mut self, bank: Option<char>) -> io::Result<usize> {
+        let bank = bank.map(|bank| bank.to_ascii_uppercase());
+        if bank.is_some_and(|bank| !('A'..='J').contains(&bank)) {
+            return Err(error("invalid bank"));
+        }
+        let targets: Vec<(usize, PathBuf)> = self
+            .pads
+            .iter()
+            .enumerate()
+            .filter(|(_, pad)| bank.is_none_or(|bank| bank == pad.bank))
+            .filter_map(|(index, pad)| pad.file.clone().map(|file| (index, file)))
+            .collect();
+        if targets.is_empty() {
+            return Err(error("there are no samples to delete"));
+        }
+        let dir = sample_dir(&self.root);
+        let transaction = start_transaction(&dir)?;
+        let mut retain = false;
+        let result = (|| {
+            let current = Card::open(&self.root)?;
+            if current.info != self.info
+                || current
+                    .pads
+                    .iter()
+                    .zip(&self.pads)
+                    .any(|(now, then)| now.file != then.file || now.file_size != then.file_size)
+            {
+                return Err(error(
+                    "card changed since it was opened; refresh and try again",
+                ));
+            }
+            let mut info = self.info.clone();
+            for (index, _) in &targets {
+                info[index * RECORD_SIZE..(index + 1) * RECORD_SIZE]
+                    .copy_from_slice(&empty_pad_record());
+            }
+            let staged_info = transaction.join("PAD_INFO.new");
+            for (path, bytes) in [
+                (&staged_info, &info),
+                (&transaction.join("PAD_INFO.original"), &self.info),
+            ] {
+                let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+                file.write_all(bytes)?;
+                file.sync_all()?;
+            }
+            let mut manifest = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(transaction.join("operation.txt"))?;
+            writeln!(
+                manifest,
+                "clear={}",
+                bank.map_or("all banks".to_string(), |bank| format!("bank {bank}"))
+            )?;
+            for (_, file) in &targets {
+                if let Some(name) = file.file_name() {
+                    writeln!(manifest, "original={}", name.to_string_lossy())?;
+                }
+            }
+            manifest.sync_all()?;
+            drop(manifest);
+            // Move the samples into the transaction, so a failure can put them back.
+            let mut moved: Vec<(PathBuf, &Path)> = Vec::new();
+            let mut fail = |message: String, moved: &[(PathBuf, &Path)]| {
+                for (backup, original) in moved.iter().rev() {
+                    if let Err(rollback) = fs::rename(backup, original) {
+                        retain = true;
+                        return error(format!(
+                            "{message}; rollback failed: {rollback}; recover from {}",
+                            transaction.display()
+                        ));
+                    }
+                }
+                error(message)
+            };
+            for (_, file) in &targets {
+                let name = file
+                    .file_name()
+                    .ok_or_else(|| error("invalid sample path"))?;
+                let backup = transaction.join(name);
+                if let Err(e) = fs::rename(file, &backup) {
+                    return Err(fail(
+                        format!("could not delete {}: {e}", file.display()),
+                        &moved,
+                    ));
+                }
+                moved.push((backup, file));
+            }
+            if let Err(e) = fs::rename(&staged_info, dir.join("PAD_INFO.BIN")) {
+                return Err(fail(format!("metadata update failed: {e}"), &moved));
+            }
+            Ok(targets.len())
+        })();
+        self.finish_transaction(&transaction, retain, result)
+    }
+
+    /// Reload the card after a committed change, then remove the transaction folder unless it
+    /// must be kept for recovery.
+    fn finish_transaction<T>(
+        &mut self,
+        transaction: &Path,
+        retain: bool,
+        result: io::Result<T>,
+    ) -> io::Result<T> {
         if result.is_ok() {
             match Card::open(&self.root) {
                 Ok(card) => *self = card,
@@ -1126,11 +1313,11 @@ impl Card {
             }
         }
         if !retain {
-            if let Err(cleanup) = fs::remove_dir_all(&transaction) {
+            if let Err(cleanup) = fs::remove_dir_all(transaction) {
                 return Err(error(format!(
                     "{}; transaction cleanup failed: {cleanup}; inspect {}",
                     match &result {
-                        Ok(()) => "change committed".to_string(),
+                        Ok(_) => "change committed".to_string(),
                         Err(e) => e.to_string(),
                     },
                     transaction.display()
@@ -1139,4 +1326,16 @@ impl Card {
         }
         result
     }
+}
+
+/// Create the transaction folder in `dir`, refusing to start while one is left over.
+fn start_transaction(dir: &Path) -> io::Result<PathBuf> {
+    let transaction = dir.join(".sp404sx-converter-transaction");
+    fs::create_dir(&transaction).map_err(|e| {
+        error(format!(
+            "cannot start transaction at {}: {e}; check for an unfinished transaction",
+            transaction.display()
+        ))
+    })?;
+    Ok(transaction)
 }

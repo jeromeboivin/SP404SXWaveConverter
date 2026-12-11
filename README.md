@@ -68,7 +68,9 @@ press Enter or refresh. The last successfully opened folder is remembered in
 A card path supplied on the command line takes precedence. Choose a bank, then
 click an empty pad to import audio. To replace a sample, select its pad and use
 **Import**; **Delete** removes the selected sample. Both replacement and
-deletion require confirmation. Double-click an assigned pad to preview it;
+deletion require confirmation. **Clear** deletes every sample in the selected
+bank (**Clear bank**) or on the whole card (**Clear all pads**), after
+confirmation, and resets those pads' settings; empty pads are left as they are. Double-click an assigned pad to preview it;
 click the playing pad or **Stop** to stop.
 
 To copy or exchange samples, click **Copy** or **Exchange** (the SP-404SX's
@@ -185,7 +187,8 @@ power loss, disconnection, or cleanup failure can leave the card inconsistent
 or a partially cleaned transaction. Stop using the card, preserve a copy of
 the entire card and transaction directory, and restore the independent backup
 if necessary. When present, `operation.txt`, `PAD_INFO.original`, and
-`original.sample` may help inspect an interrupted operation. Pad transfers use
+`original.sample` may help inspect an interrupted operation; a clear keeps
+each deleted sample under its own name until it finishes. Pad transfers use
 `source.original`, `target.original`, and sample snapshots where applicable.
 Do not assume all of these files survived. Do not remove the transaction
 directory until the card has been checked or restored.
