@@ -20,7 +20,7 @@ fn print_usage() {
          The list and play commands are read-only. CLI playback requires ffplay and \
          previews the entire sample without pad trim settings.\n\n\
          export converts audio files (any format FFmpeg reads) or assigned pads (such as A1) \
-         to pad-format WAV files in LIBRARY/FOLDER on the card, for the on-device sample \
+         to plain WAV files in LIBRARY/FOLDER on the card, for the on-device sample \
          browser. It never changes the pads. Existing library files are only replaced \
          with --overwrite."
     );
