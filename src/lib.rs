@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 
 pub mod ai;
 pub mod editor;
+mod library;
 mod transfer;
 mod write;
+pub use library::{check_library_name, LibraryExport, LibrarySource, LIBRARY_DIR};
 pub use transfer::PadTransfer;
 
 pub const BANKS: usize = 10;

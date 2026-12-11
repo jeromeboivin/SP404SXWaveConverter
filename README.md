@@ -78,6 +78,38 @@ needs an empty destination. Exchange swaps two occupied pads, or moves the
 sample if the destination is empty. These operations retain the samples and
 their pad settings.
 
+## Export to library
+
+The library is a set of folders under `LIBRARY` at the card root, for a sample
+browser on the sampler that loads a library file onto a pad. Click **Library**,
+type a folder name (or pick an existing folder from the list next to it), then
+either press the pads to export, in any bank, and press **REC**, or click
+**Files** to pick audio files. Press a chosen pad again to remove it; **Cancel**
+or Esc aborts. The command line does the same:
+
+```sh
+cargo run -- export /path/to/card Drums kick.flac "Snare roll.mp3"
+cargo run -- export /path/to/card "My pads" --pad A1 --pad B12
+```
+
+Each file becomes `LIBRARY/<folder>/<name>.WAV`, where `<name>` is the source
+file's name without its extension (for a pad, its sample's name, such as
+`A0000001`). The folders are created when needed, one level deep. Audio is
+converted as for a pad import (up to 44.1 kHz, mono or stereo, 16-bit, or 8-bit
+kept), but written as a plain PCM WAV with a standard 44-byte header and no
+extra chunks, a file the sampler's own import accepts; the sampler converts it
+when it loads it onto a pad. Library files hold no pad settings, so a loaded
+file gets the defaults of the sampler's own import. Exporting never changes the pads, `PAD_INFO.BIN` or
+anything under `ROLAND`.
+
+Long names are fine. Names a FAT card cannot store are refused: the characters
+`" * / : < > ? \ |`, control characters, a name starting with a dot, or ending
+with a space or a dot. A file already in the folder (in any letter case) is only
+replaced after you confirm it in the GUI, or with `--overwrite` on the command
+line. All sources are converted before anything is written, so a failed
+conversion leaves the library unchanged. Conversion is staged in a hidden
+`.sp404sx-export-…` folder at the card root, removed when the export ends.
+
 Select an assigned pad and click **Edit** to open its waveform in a separate
 window. Main-window controls are disabled until the editor is closed; the main
 window is not resized. On platforms without separate viewport support the editor
@@ -130,7 +162,8 @@ offsets, but does not reproduce other sampler effects or pad settings.
 Conversion runs synchronously and the window may be unresponsive during a
 large import.
 
-The command line also supports read-only listing and full-file playback:
+Besides `export`, the command line supports read-only listing and full-file
+playback:
 
 ```sh
 cargo run -- list /path/to/card A

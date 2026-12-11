@@ -74,7 +74,29 @@ pub(crate) fn inspect_source(source: &Path) -> io::Result<AudioFormat> {
     })
 }
 
+/// The header a converted sample gets.
+#[derive(Clone, Copy)]
+pub(crate) enum Header {
+    /// Roland's 512-byte pad header, holding the pad's index.
+    Pad(usize),
+    /// A standard 44-byte PCM WAV header with no extra chunks.
+    Plain,
+}
+
+/// Convert `source` to a pad-format WAV staged in `directory`, with `index` in its header.
+/// Returns the staged file, its size and its channel count.
 fn create_sample(source: &Path, directory: &Path, index: usize) -> io::Result<(PathBuf, u32, u8)> {
+    convert(source, directory, Header::Pad(index))
+}
+
+/// Convert `source` with FFmpeg as a pad import does (up to 44.1 kHz, mono or stereo, 16-bit
+/// or 8-bit kept) and stage it in `directory` as a WAV with `header`.
+/// Returns the staged file, the end of its audio data and its channel count.
+pub(crate) fn convert(
+    source: &Path,
+    directory: &Path,
+    header: Header,
+) -> io::Result<(PathBuf, u32, u8)> {
     let format = inspect_source(source)?;
     let channels = format.channels.min(2) as u8;
     let sample_rate = format.sample_rate.min(44100);
@@ -123,30 +145,45 @@ fn create_sample(source: &Path, directory: &Path, index: usize) -> io::Result<(P
         return Err(error("the converted audio has no complete sample frames"));
     }
     let length = u32::try_from(length).map_err(|_| error("sample is too large"))?;
-    let end = DATA_OFFSET
+    let header_size = match header {
+        Header::Pad(_) => DATA_OFFSET,
+        Header::Plain => 44,
+    };
+    let end = header_size
         .checked_add(length)
         .ok_or_else(|| error("sample is too large"))?;
     let size = end
         .checked_add(length % 2)
         .ok_or_else(|| error("sample is too large"))?;
-    let mut header = [0u8; DATA_OFFSET as usize];
+    let kind = header;
+    let mut header = vec![0u8; header_size as usize];
     header[0..4].copy_from_slice(b"RIFF");
     header[4..8].copy_from_slice(&(size - 8).to_le_bytes());
     header[8..16].copy_from_slice(b"WAVEfmt ");
-    header[16..20].copy_from_slice(&18u32.to_le_bytes());
+    let fmt_size: u32 = match kind {
+        Header::Pad(_) => 18,
+        Header::Plain => 16,
+    };
+    header[16..20].copy_from_slice(&fmt_size.to_le_bytes());
     header[20..22].copy_from_slice(&1u16.to_le_bytes());
     header[22..24].copy_from_slice(&u16::from(channels).to_le_bytes());
     header[24..28].copy_from_slice(&sample_rate.to_le_bytes());
     header[28..32].copy_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
     header[32..34].copy_from_slice(&block_align.to_le_bytes());
     header[34..36].copy_from_slice(&bits.to_le_bytes());
-    header[38..42].copy_from_slice(b"RLND");
-    header[42..46].copy_from_slice(&458u32.to_le_bytes());
-    header[46..54].copy_from_slice(b"roifspsx");
-    header[54..58].copy_from_slice(&4u32.to_le_bytes());
-    header[58..62].copy_from_slice(&(index as u32).to_le_bytes());
-    header[504..508].copy_from_slice(b"data");
-    header[508..512].copy_from_slice(&length.to_le_bytes());
+    match kind {
+        Header::Pad(index) => {
+            header[38..42].copy_from_slice(b"RLND");
+            header[42..46].copy_from_slice(&458u32.to_le_bytes());
+            header[46..54].copy_from_slice(b"roifspsx");
+            header[54..58].copy_from_slice(&4u32.to_le_bytes());
+            header[58..62].copy_from_slice(&(index as u32).to_le_bytes());
+        }
+        Header::Plain => {}
+    }
+    let data = header_size as usize - 8;
+    header[data..data + 4].copy_from_slice(b"data");
+    header[data + 4..data + 8].copy_from_slice(&length.to_le_bytes());
     let staged = directory.join("sample.new");
     let mut output = OpenOptions::new()
         .write(true)
@@ -307,10 +344,10 @@ impl Pad {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn card() -> (tempfile::TempDir, Card) {
+    pub(crate) fn card() -> (tempfile::TempDir, Card) {
         let root = tempfile::tempdir().unwrap();
         let dir = sample_dir(root.path());
         fs::create_dir_all(&dir).unwrap();
@@ -323,7 +360,7 @@ mod tests {
         (root, card)
     }
 
-    fn wav(path: &Path, channels: u16) -> Vec<u8> {
+    pub(crate) fn wav(path: &Path, channels: u16) -> Vec<u8> {
         let samples: Vec<u8> = (0..(8 * channels))
             .flat_map(|n| (n as i16).to_le_bytes())
             .collect();

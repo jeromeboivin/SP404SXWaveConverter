@@ -1,6 +1,6 @@
 use crate::gui_editor::{Action as EditorAction, EditorView};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use sp404sx_wave_converter::{Card, PadTransfer};
+use sp404sx_wave_converter::{Card, LibrarySource, PadTransfer};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -142,12 +142,19 @@ struct PendingTransfer {
     destination: Option<(char, u8)>,
 }
 
+/// Export to the card's library: name a folder, press pads in any bank then REC, or pick files.
+struct PendingExport {
+    folder: String,
+    pads: Vec<(char, u8)>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PadMark {
     None,
     Candidate(bool),
     Source,
     Destination,
+    Chosen,
 }
 
 struct App {
@@ -156,6 +163,7 @@ struct App {
     bank: char,
     selected: Option<u8>,
     transfer: Option<PendingTransfer>,
+    export: Option<PendingExport>,
     player: Option<Child>,
     playing: Option<(char, u8)>,
     message: String,
@@ -188,6 +196,7 @@ impl App {
             bank: 'A',
             selected: None,
             transfer: None,
+            export: None,
             player: None,
             playing: None,
             message,
@@ -204,6 +213,7 @@ impl App {
     fn open_card(&mut self, remember: bool) {
         self.selected = None;
         self.transfer = None;
+        self.export = None;
         match Card::open(&self.root) {
             Ok(card) => {
                 self.card = Some(card);
@@ -531,6 +541,176 @@ impl App {
         self.refresh_after_change();
     }
 
+    fn start_export(&mut self) {
+        if !self.stop() {
+            return;
+        }
+        let pads = self
+            .selected
+            .filter(|number| self.pad_has_sample(self.bank, *number))
+            .map(|number| vec![(self.bank, number)])
+            .unwrap_or_default();
+        self.selected = None;
+        self.export = Some(PendingExport {
+            folder: String::new(),
+            pads,
+        });
+        self.message = "LIB: name a library folder, then press pads and REC, \
+                        or pick audio files with Files."
+            .into();
+    }
+
+    fn cancel_export(&mut self) {
+        if self.export.take().is_some() {
+            self.message = "Cancelled.".into();
+        }
+    }
+
+    /// A pad was pressed while choosing pads to export: add or remove it.
+    fn toggle_export_pad(&mut self, number: u8) {
+        let pad = (self.bank, number);
+        let has_sample = self.pad_has_sample(pad.0, pad.1);
+        let Some(export) = self.export.as_mut() else {
+            return;
+        };
+        if !has_sample {
+            self.message = "That pad is empty; press a pad that holds a sample.".into();
+            return;
+        }
+        if let Some(index) = export.pads.iter().position(|chosen| *chosen == pad) {
+            export.pads.remove(index);
+        } else {
+            export.pads.push(pad);
+        }
+        self.message = if export.pads.is_empty() {
+            "No pads chosen; press the pads to export.".into()
+        } else {
+            let names: Vec<String> = export
+                .pads
+                .iter()
+                .map(|(bank, number)| format!("{bank}{number}"))
+                .collect();
+            format!("Chosen: {}. Press REC to export.", names.join(", "))
+        };
+    }
+
+    /// Write `sources` to the library folder being chosen, asking before replacing files.
+    fn export_sources(
+        &mut self,
+        sources: Vec<LibrarySource>,
+        confirm: impl FnOnce(&str, &str) -> bool,
+    ) {
+        let Some(folder) = self.export.as_ref().map(|export| export.folder.clone()) else {
+            return;
+        };
+        let Some(card) = self.card.as_ref() else {
+            self.message = "Open a formatted card first.".into();
+            return;
+        };
+        let plan = match card.plan_library_export(&folder, &sources) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.message = format!("Export failed: {error}");
+                return;
+            }
+        };
+        let existing: Vec<&str> = plan
+            .iter()
+            .filter(|export| export.exists)
+            .map(|export| export.name.as_str())
+            .collect();
+        let overwrite = !existing.is_empty();
+        if overwrite
+            && !confirm(
+                "Replace library files?",
+                &format!(
+                    "Replace these files in LIBRARY/{folder}?\n{}",
+                    existing.join("\n")
+                ),
+            )
+        {
+            self.message = "Nothing exported.".into();
+            return;
+        }
+        self.message = match card.export_to_library(&folder, &sources, overwrite) {
+            Ok(written) => {
+                self.export = None;
+                format!("Exported {} file(s) to LIBRARY/{folder}.", written.len())
+            }
+            Err(error) => format!("Export failed: {error}"),
+        };
+    }
+
+    /// The folder field, existing folders, Files, REC and Cancel shown while exporting.
+    fn export_controls(&mut self, ui: &mut egui::Ui) {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+        let (Some(export), card) = (self.export.as_mut(), self.card.as_ref()) else {
+            return;
+        };
+        ui.label(
+            egui::RichText::new("LIB")
+                .monospace()
+                .strong()
+                .color(Color32::from_rgb(70, 220, 120)),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut export.folder)
+                .desired_width(80.0)
+                .hint_text("Folder"),
+        )
+        .on_hover_text("Library folder: LIBRARY/<folder> on the card");
+        egui::ComboBox::from_id_salt("library folder")
+            .selected_text("")
+            .width(16.0)
+            .show_ui(ui, |ui| match card.map(Card::library_folders) {
+                Some(Ok(folders)) if !folders.is_empty() => {
+                    for folder in folders {
+                        if ui
+                            .selectable_label(export.folder == folder, &folder)
+                            .clicked()
+                        {
+                            export.folder = folder;
+                        }
+                    }
+                }
+                Some(Err(error)) => {
+                    ui.label(format!("Could not list folders: {error}"));
+                }
+                _ => {
+                    ui.label("No library folders yet.");
+                }
+            })
+            .response
+            .on_hover_text("Existing library folders");
+        let named = !export.folder.is_empty();
+        let ready = named && !export.pads.is_empty();
+        let pads = export.pads.clone();
+        let files = ui
+            .add_enabled(named, egui::Button::new("Files"))
+            .on_hover_text("Pick audio files to export to the library folder")
+            .clicked();
+        let rec = rec_button(ui, ready);
+        let cancel = ui.button("Cancel").clicked();
+        if files {
+            if let Some(paths) = rfd::FileDialog::new()
+                .set_title("Select audio files for the library")
+                .pick_files()
+            {
+                let sources = paths.into_iter().map(LibrarySource::File).collect();
+                self.export_sources(sources, Self::confirm);
+            }
+        } else if rec {
+            let sources = pads
+                .into_iter()
+                .map(|(bank, number)| LibrarySource::Pad(bank, number))
+                .collect();
+            self.export_sources(sources, Self::confirm);
+        } else if cancel {
+            self.cancel_export();
+        }
+    }
+
     fn refresh_after_change(&mut self) {
         match Card::open(&self.root) {
             Ok(card) => self.card = Some(card),
@@ -565,6 +745,23 @@ impl Drop for App {
     }
 }
 
+/// The blinking REC button that confirms a pad operation.
+fn rec_button(ui: &mut egui::Ui, ready: bool) -> bool {
+    let lit = ((ui.input(|input| input.time) * 2.0) as u64).is_multiple_of(2);
+    let fill = if !ready {
+        Color32::from_gray(60)
+    } else if lit {
+        Color32::from_rgb(235, 40, 30)
+    } else {
+        Color32::from_rgb(120, 25, 20)
+    };
+    ui.add_enabled(
+        ready,
+        egui::Button::new(egui::RichText::new("REC").strong().color(Color32::WHITE)).fill(fill),
+    )
+    .clicked()
+}
+
 fn paint_pad(ui: &egui::Ui, rect: Rect, number: u8, assigned: bool, selected: bool, mark: PadMark) {
     let painter = ui.painter();
     if assigned {
@@ -588,6 +785,7 @@ fn paint_pad(ui: &egui::Ui, rect: Rect, number: u8, assigned: bool, selected: bo
         PadMark::Candidate(true) => Some((Color32::from_rgb(255, 215, 40), None)),
         PadMark::Source => Some((Color32::from_rgb(255, 150, 30), Some("FROM"))),
         PadMark::Destination => Some((Color32::from_rgb(70, 170, 255), Some("TO"))),
+        PadMark::Chosen => Some((Color32::from_rgb(70, 220, 120), Some("LIB"))),
         _ => None,
     };
     if let Some((color, label)) = tag {
@@ -623,10 +821,9 @@ fn paint_pad(ui: &egui::Ui, rect: Rect, number: u8, assigned: bool, selected: bo
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let editor_viewport = egui::ViewportId::from_hash_of("sample_editor");
-        if self.transfer.is_some()
-            && ctx.input(|input| input.key_pressed(egui::Key::Escape))
-        {
+        if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.cancel_transfer();
+            self.cancel_export();
         }
         if self.editor.is_some() && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -754,6 +951,10 @@ impl eframe::App for App {
                                     );
                                     let here = (self.bank, number);
                                     let blink = (ui.input(|input| input.time) * 2.0) as u64 % 2 == 0;
+                                    let chosen = self
+                                        .export
+                                        .as_ref()
+                                        .is_some_and(|export| export.pads.contains(&here));
                                     let mark = match self.transfer {
                                         Some(t) if t.source == Some(here) => PadMark::Source,
                                         Some(t) if t.destination == Some(here) => {
@@ -769,6 +970,10 @@ impl eframe::App for App {
                                         {
                                             PadMark::Candidate(blink)
                                         }
+                                        None if chosen => PadMark::Chosen,
+                                        None if self.export.is_some() && assigned => {
+                                            PadMark::Candidate(blink)
+                                        }
                                         _ => PadMark::None,
                                     };
                                     paint_pad(
@@ -782,6 +987,8 @@ impl eframe::App for App {
                                     if response.clicked() {
                                         if self.transfer.is_some() {
                                             self.pick_pad(number);
+                                        } else if self.export.is_some() {
+                                            self.toggle_export_pad(number);
                                         } else {
                                             self.selected = Some(number);
                                             if assigned && response.double_clicked() {
@@ -799,6 +1006,7 @@ impl eframe::App for App {
                             }
                         });
                         ui.horizontal_wrapped(|ui| match self.transfer {
+                            None if self.export.is_some() => self.export_controls(ui),
                             None => {
                                 ui.label("Pads:");
                                 let enabled = self.card.is_some();
@@ -822,6 +1030,17 @@ impl eframe::App for App {
                                 {
                                     self.start_transfer(PadMode::Exchange);
                                 }
+                                if ui
+                                    .add_enabled(enabled, egui::Button::new("Library"))
+                                    .on_hover_text(
+                                        "Export pads or audio files to LIBRARY/<folder> on the \
+                                         card, for the sampler's sample browser; pads are not \
+                                         changed",
+                                    )
+                                    .clicked()
+                                {
+                                    self.start_export();
+                                }
                             }
                             Some(transfer) => {
                                 ui.ctx()
@@ -836,24 +1055,7 @@ impl eframe::App for App {
                                     .color(Color32::from_rgb(255, 150, 30)),
                                 );
                                 let ready = transfer.source.is_some() && transfer.destination.is_some();
-                                let lit = (ui.input(|input| input.time) * 2.0) as u64 % 2 == 0;
-                                let fill = if !ready {
-                                    Color32::from_gray(60)
-                                } else if lit {
-                                    Color32::from_rgb(235, 40, 30)
-                                } else {
-                                    Color32::from_rgb(120, 25, 20)
-                                };
-                                if ui
-                                    .add_enabled(
-                                        ready,
-                                        egui::Button::new(
-                                            egui::RichText::new("REC").strong().color(Color32::WHITE),
-                                        )
-                                        .fill(fill),
-                                    )
-                                    .clicked()
-                                {
+                                if rec_button(ui, ready) {
                                     self.finish_transfer();
                                 }
                                 if ui.button("Cancel").clicked() {
@@ -865,7 +1067,10 @@ impl eframe::App for App {
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(
-                                    self.card.is_some() && self.selected.is_some() && self.transfer.is_none(),
+                                    self.card.is_some()
+                                        && self.selected.is_some()
+                                        && self.transfer.is_none()
+                                        && self.export.is_none(),
                                     egui::Button::new("Import").min_size(Vec2::new(75.0, 23.0)),
                                 )
                                 .clicked()
@@ -878,6 +1083,7 @@ impl eframe::App for App {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     let can_delete = self.transfer.is_none()
+                                        && self.export.is_none()
                                         && self.selected.is_some_and(|number| {
                                         self.card
                                             .as_ref()
@@ -1232,6 +1438,76 @@ mod tests {
         assert_eq!(free_pads(card, 'J', 2), vec![('J', 1), ('J', 2)]);
         assert_eq!(free_pads(card, 'A', 1), vec![('A', 2)]);
         assert_eq!(free_pads(card, 'A', 200).len(), 117);
+    }
+
+    #[test]
+    fn library_flow_toggles_assigned_pads_across_banks() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app_with_samples(
+            temp.path(),
+            &["A0000001.WAV", "A0000003.WAV", "B0000002.WAV"],
+        );
+        app.selected = Some(1);
+        app.start_export();
+        assert_eq!(app.export.as_ref().unwrap().pads, vec![('A', 1)]);
+        app.toggle_export_pad(2); // empty pads cannot be exported
+        assert!(app.message.contains("empty"));
+        app.toggle_export_pad(3);
+        app.bank = 'B';
+        app.toggle_export_pad(2);
+        assert_eq!(
+            app.export.as_ref().unwrap().pads,
+            vec![('A', 1), ('A', 3), ('B', 2)]
+        );
+        app.bank = 'A';
+        app.toggle_export_pad(1); // pressing a chosen pad again removes it
+        assert_eq!(app.export.as_ref().unwrap().pads, vec![('A', 3), ('B', 2)]);
+        assert!(app.message.contains("A3, B2"));
+        app.cancel_export();
+        assert!(app.export.is_none());
+    }
+
+    #[test]
+    fn library_export_asks_before_replacing_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut app = app_with_samples(temp.path(), &[]);
+        let source = temp.path().join("Kick.flac");
+        let status = Command::new("ffmpeg")
+            .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i"])
+            .arg("sine=frequency=440:sample_rate=22050:duration=0.05")
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let exported = temp.path().join("LIBRARY/Drums/Kick.WAV");
+        let sources = || vec![LibrarySource::File(source.clone())];
+
+        app.start_export();
+        app.export.as_mut().unwrap().folder = "a:b".into();
+        app.export_sources(sources(), |_, _| panic!("nothing to replace"));
+        assert!(app.message.contains("Export failed"));
+        assert!(app.export.is_some());
+
+        app.export.as_mut().unwrap().folder = "Drums".into();
+        app.export_sources(sources(), |_, _| panic!("nothing to replace"));
+        assert!(app.export.is_none());
+        assert!(app.message.contains("Exported 1 file(s) to LIBRARY/Drums"));
+        let first = std::fs::read(&exported).unwrap();
+        assert_eq!(&first[36..40], b"data"); // a plain 44-byte WAV header
+
+        std::fs::write(&exported, b"older").unwrap();
+        app.start_export();
+        app.export.as_mut().unwrap().folder = "Drums".into();
+        app.export_sources(sources(), |_, question| {
+            assert!(question.contains("Kick.WAV"));
+            false
+        });
+        assert_eq!(app.message, "Nothing exported.");
+        assert_eq!(std::fs::read(&exported).unwrap(), b"older");
+        app.export_sources(sources(), |_, _| true);
+        assert_eq!(std::fs::read(&exported).unwrap(), first);
+        let card = app.card.as_ref().unwrap();
+        assert!(card.pads().iter().all(|pad| pad.file.is_none()));
     }
 
     #[test]

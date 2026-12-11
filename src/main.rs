@@ -1,4 +1,4 @@
-use sp404sx_wave_converter::Card;
+use sp404sx_wave_converter::{Card, LibrarySource};
 use std::env;
 use std::process::{Command, ExitCode};
 
@@ -15,9 +15,14 @@ fn print_usage() {
          Usage:\n  \
          sp404sx-wave-converter gui [CARD_ROOT]\n  \
          sp404sx-wave-converter list CARD_ROOT [BANK]\n  \
-         sp404sx-wave-converter play CARD_ROOT BANK PAD\n\n\
+         sp404sx-wave-converter play CARD_ROOT BANK PAD\n  \
+         sp404sx-wave-converter export CARD_ROOT FOLDER [--overwrite] (FILE | --pad PAD)...\n\n\
          The list and play commands are read-only. CLI playback requires ffplay and \
-         previews the entire sample without pad trim settings."
+         previews the entire sample without pad trim settings.\n\n\
+         export converts audio files (any format FFmpeg reads) or assigned pads (such as A1) \
+         to pad-format WAV files in LIBRARY/FOLDER on the card, for the on-device sample \
+         browser. It never changes the pads. Existing library files are only replaced \
+         with --overwrite."
     );
 }
 
@@ -75,6 +80,41 @@ fn run() -> Result<(), String> {
                 return Err(format!("ffplay failed: {status}"));
             }
         }
+        Some("export") => {
+            if args.len() < 3 {
+                return Err("export requires a card root, a folder name and files or pads".into());
+            }
+            let mut overwrite = false;
+            let mut sources = Vec::new();
+            let mut rest = args[3..].iter();
+            while let Some(arg) = rest.next() {
+                match arg.as_str() {
+                    "--overwrite" => overwrite = true,
+                    "--pad" => {
+                        let pad = rest.next().ok_or("--pad requires a pad such as A1")?;
+                        let (bank, number) = parse_pad(pad)?;
+                        sources.push(LibrarySource::Pad(bank, number));
+                    }
+                    _ => sources.push(LibrarySource::File(arg.into())),
+                }
+            }
+            if sources.is_empty() {
+                return Err("export requires at least one file or --pad".into());
+            }
+            let card = Card::open(&args[1]).map_err(|error| error.to_string())?;
+            let written = card
+                .export_to_library(&args[2], &sources, overwrite)
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        format!("{error}; add --overwrite to replace them")
+                    } else {
+                        error.to_string()
+                    }
+                })?;
+            for path in written {
+                println!("{}", path.display());
+            }
+        }
         Some("--help" | "-h" | "help") => print_usage(),
         Some(command) => return Err(format!("unknown command: {command}")),
     }
@@ -91,6 +131,21 @@ fn parse_bank(value: &str) -> Result<char, String> {
         return Err("bank must be A through J".into());
     }
     Ok(bank)
+}
+
+/// Parse a pad such as `A1` or `j12`.
+fn parse_pad(value: &str) -> Result<(char, u8), String> {
+    let split = value
+        .char_indices()
+        .nth(1)
+        .map_or(value.len(), |(index, _)| index);
+    let bank = parse_bank(&value[..split])?;
+    let number = value[split..]
+        .parse::<u8>()
+        .ok()
+        .filter(|number| (1..=12).contains(number))
+        .ok_or_else(|| format!("{value} is not a pad: use a bank and a number, such as A1"))?;
+    Ok((bank, number))
 }
 
 fn main() -> ExitCode {
